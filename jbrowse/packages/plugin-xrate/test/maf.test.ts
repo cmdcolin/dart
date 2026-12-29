@@ -2,32 +2,41 @@ import { describe, expect, it } from 'vitest'
 
 import { parseAlignment, referencePositions, toStockholm } from '../src/core/alignment'
 import { parseRowName } from '../src/core/annotations'
-import { MAF_COLUMN_LIMIT, mafAlignment, mafTracks, treeFitsRows } from '../src/XrateAnalysisView/mafAlignment'
+import { MAF_COLUMN_LIMIT, mafAlignment, mafTracks } from '../src/XrateAnalysisView/mafAlignment'
 
-// A session holding one whole-genome alignment track, as
-// jbrowse-plugin-mafviewer configures one, and an assembly to read the
-// reference from. The RPC methods answer the way that plugin's do:
-// MafGetSequences returns one aligned row per species and leaves the
-// reference out, since it belongs to the assembly.
+const REFERENCE = 'ACGTACGTAC'
+
+const ROWS: Record<string, string> = {
+  GRCh38: REFERENCE,
+  panTro4: 'ACGTACGTAC',
+  mm10: 'ACG-ACGTAT',
+  rn5: 'ACGTACCTAC',
+}
+
+// A session of JBrowse 5 holding one whole-genome alignment track, and an
+// assembly to read the reference from. The RPC methods answer the way JBrowse's
+// do: LinearMafGetAlignmentData lists the species with the track's tree and
+// says which is the reference, and MafGetSequences returns an object whose rows
+// answer the samples it was given by name. test/e2e.mjs asks JBrowse itself.
 function session(options: {
-  samples?: unknown
-  rows?: string[]
+  sources?: { name: string; label?: string }[]
+  rows?: Record<string, string>
   reference?: string
-  nhLocation?: unknown
+  tree?: string
+  // the species the parser read as the reference, if the track lists it
+  refSampleId?: string | null
+  adapter?: string
+  dropRow?: boolean
   calls?: { method: string; args: Record<string, unknown> }[]
 } = {}) {
-  const rows = options.rows ?? ['ACGTACGTAC', 'ACG-ACGTAT', 'ACGTACCTAC']
+  const rows = options.rows ?? ROWS
   return {
     tracks: [
       {
         trackId: 'hg38.100way',
         type: 'MafTrack',
         name: '100-way alignment',
-        adapter: {
-          type: 'BigMafAdapter',
-          samples: options.samples ?? ['panTro4', 'mm10', 'rn5'],
-          ...(options.nhLocation === undefined ? {} : { nhLocation: options.nhLocation }),
-        },
+        adapter: { type: options.adapter ?? 'BigMafAdapter' },
       },
       { trackId: 'genes', type: 'FeatureTrack', name: 'Genes', adapter: { type: 'Gff3TabixAdapter' } },
     ],
@@ -38,9 +47,18 @@ function session(options: {
     rpcManager: {
       call: (_sessionId: string, method: string, args: Record<string, unknown>) => {
         options.calls?.push({ method, args })
-        if (method === 'MafGetSequences') return Promise.resolve(rows)
-        if (method === 'MafGetSamples') return Promise.resolve(['panTro4', 'mm10', 'rn5'])
-        if (method === 'CoreGetSequence') return Promise.resolve(options.reference ?? 'ACGTACGTAC')
+        if (method === 'LinearMafGetAlignmentData') {
+          return Promise.resolve({
+            samples: options.sources ?? Object.keys(ROWS).map((name) => ({ name, label: name })),
+            treeNewick: options.tree,
+            regionData: { refSampleId: options.refSampleId === null ? undefined : 'GRCh38' },
+          })
+        }
+        if (method === 'MafGetSequences') {
+          const asked = (args.samples as { name: string }[]).map(({ name }) => rows[name] ?? '----------')
+          return Promise.resolve({ rows: options.dropRow ? asked.slice(1) : asked, colToGenomePos: [], regionStartCols: [0] })
+        }
+        if (method === 'CoreGetSequence') return Promise.resolve(options.reference ?? REFERENCE)
         return Promise.reject(new Error(`no such method ${method}`))
       },
     },
@@ -53,15 +71,18 @@ describe('alignments from a whole-genome alignment track', () => {
   it('offers the alignment tracks of the session and no others', () => {
     expect(mafTracks(session())).toEqual([{ trackId: 'hg38.100way', name: '100-way alignment' }])
     expect(mafTracks({ tracks: [] })).toEqual([])
-    // mafviewer need not be installed: without its tracks there is nothing to offer
     expect(mafTracks({ tracks: [{ trackId: 'genes', adapter: { type: 'Gff3TabixAdapter' } }] })).toEqual([])
   })
 
+  it.each(['BigMafAdapter', 'MafTabixAdapter', 'BgzipMafAdapter', 'BgzipTaffyAdapter'])('offers a track of %s', (adapter) => {
+    expect(mafTracks(session({ adapter }))).toHaveLength(1)
+  })
+
   it('puts the reference first and the species after it', async () => {
-    const { alignment, referenceRow, note } = await mafAlignment(session(), 'hg38.100way', region, 'hg38')
+    const { alignment, reference, note } = await mafAlignment(session(), 'hg38.100way', region, 'hg38')
     // the row name carries the coordinates, so the view reads the reference
     // position off it as it does for a file
-    expect(referenceRow).toBe('chr1/1001-1010')
+    expect(reference).toEqual({ row: 'chr1/1001-1010', refName: 'chr1', start: 1001, reverse: false })
     expect(alignment.names).toEqual(['chr1/1001-1010', 'panTro4', 'mm10', 'rn5'])
     expect(alignment.rows).toEqual(['ACGTACGTAC', 'ACGTACGTAC', 'ACG-ACGTAT', 'ACGTACCTAC'])
     expect(note).toMatch(/4 rows, 10 columns from 100-way alignment/)
@@ -79,34 +100,65 @@ describe('alignments from a whole-genome alignment track', () => {
     // configurations go over RPC as data, not as nodes of the session's tree
     expect(sequences.args.adapterConfig).toMatchObject({ type: 'BigMafAdapter' })
     expect(calls.find((c) => c.method === 'CoreGetSequence')!.args.adapterConfig).toEqual({ type: 'BgzipFastaAdapter' })
-    // the samples are configured, so there is no need to ask for them
-    expect(calls.some((c) => c.method === 'MafGetSamples')).toBe(false)
+    // the rows are matched by name, and the reference is not one of them
+    expect(sequences.args.samples).toEqual(['panTro4', 'mm10', 'rn5'].map((name) => ({ name, label: name })))
   })
 
-  it('asks the track for its species when none are configured', async () => {
+  it('asks for whole bases, whatever the view shows', async () => {
     const calls: { method: string; args: Record<string, unknown> }[] = []
-    const { alignment } = await mafAlignment(session({ samples: [], calls }), 'hg38.100way', region, 'hg38')
-    expect(calls.some((c) => c.method === 'MafGetSamples')).toBe(true)
-    expect(alignment.names.slice(1)).toEqual(['panTro4', 'mm10', 'rn5'])
+    const visible = { ...region, start: 1000.6, end: 1009.4 }
+    const { reference } = await mafAlignment(session({ calls }), 'hg38.100way', visible, 'hg38')
+    expect(reference).toEqual({ row: 'chr1/1001-1010', refName: 'chr1', start: 1001, reverse: false })
+    for (const { args } of calls.filter((c) => c.args.regions)) {
+      expect(args.regions).toEqual([{ ...region, assemblyName: 'hg38' }])
+    }
+  })
+
+  it('keeps every species when the track leaves the reference out', async () => {
+    // panTro4 has the reference's bases here and is still a species of its own
+    const sources = [{ name: 'panTro4' }, { name: 'mm10' }, { name: 'rn5' }]
+    const unlisted = session({ sources, refSampleId: null })
+    const { alignment } = await mafAlignment(unlisted, 'hg38.100way', region, 'hg38')
+    expect(alignment.names).toEqual(['chr1/1001-1010', 'panTro4', 'mm10', 'rn5'])
+  })
+
+  it('leaves out the copies of a duplicated species, and says so', async () => {
+    const sources = ['GRCh38', 'panTro4', 'mm10', 'mm10~2', 'rn5', 'odd~1'].map((name) => ({ name }))
+    const rows = { ...ROWS, 'mm10~2': 'ACGTACGTTT', 'odd~1': 'ACGTACGTTT' }
+    const { alignment, note } = await mafAlignment(session({ sources, rows }), 'hg38.100way', region, 'hg38')
+    // a name of that shape with no species it is a copy of is only a name
+    expect(alignment.names.slice(1)).toEqual(['panTro4', 'mm10', 'rn5', 'odd~1'])
+    expect(note).toMatch(/1 duplicated row left out/)
   })
 
   it('takes the label of a species that has one', async () => {
-    const samples = [{ id: 'panTro4', label: 'chimp' }, { id: 'mm10', label: 'mouse' }, { id: 'rn5' }]
-    const { alignment } = await mafAlignment(session({ samples }), 'hg38.100way', region, 'hg38')
+    const sources = [{ name: 'panTro4', label: 'chimp' }, { name: 'mm10', label: 'mouse' }, { name: 'rn5' }]
+    const { alignment } = await mafAlignment(session({ sources }), 'hg38.100way', region, 'hg38')
     expect(alignment.names.slice(1)).toEqual(['chimp', 'mouse', 'rn5'])
   })
 
   it('makes every name one Stockholm can carry, and keeps them distinct', async () => {
-    const samples = [{ id: 'a', label: 'Pan troglodytes' }, { id: 'b', label: 'Pan troglodytes' }, { id: 'c', label: 'mm10/1-99' }]
-    const { alignment } = await mafAlignment(session({ samples }), 'hg38.100way', region, 'hg38')
+    const sources = [
+      { name: 'panTro4', label: 'Pan troglodytes' },
+      { name: 'mm10', label: 'Pan troglodytes' },
+      { name: 'rn5', label: 'mm10/1-99' },
+    ]
+    const { alignment } = await mafAlignment(session({ sources }), 'hg38.100way', region, 'hg38')
     // a name with a space in it would be two fields of a Stockholm line, and a
     // name shaped like coordinates would be read as a reference position
     expect(alignment.names.slice(1)).toEqual(['Pan_troglodytes', 'Pan_troglodytes_2', 'mm10/1-99_'])
   })
 
+  it('takes the punctuation of a tree out of a name', async () => {
+    const sources = [{ name: 'panTro4', label: 'Chimp (panTro4)' }, { name: 'mm10' }, { name: 'rn5' }]
+    const { alignment } = await mafAlignment(session({ sources }), 'hg38.100way', region, 'hg38')
+    expect(alignment.names[1]).toBe('Chimp_panTro4_')
+    expect(parseAlignment(toStockholm(alignment))!.names).toEqual(alignment.names)
+  })
+
   it('leaves out a species that is not aligned in the region', async () => {
     const { alignment, note } = await mafAlignment(
-      session({ rows: ['ACGTACGTAC', '----------', 'ACGTACCTAC'] }),
+      session({ rows: { ...ROWS, mm10: '----------' } }),
       'hg38.100way',
       region,
       'hg38',
@@ -129,26 +181,29 @@ describe('alignments from a whole-genome alignment track', () => {
     expect(note).toMatch(/no tree on the track, so one is estimated/)
   })
 
-  it('does not take the placeholder the adapter is configured with for a tree', async () => {
-    // BigMafAdapter's nhLocation defaults to /path/to/my.nh, which is not a file
-    const placeholder = session({ nhLocation: { uri: '/path/to/my.nh', locationType: 'UriLocation' } })
-    const { alignment, note } = await mafAlignment(placeholder, 'hg38.100way', region, 'hg38')
+  it('does not use the track\u2019s tree, and says so', async () => {
+    const { alignment, note } = await mafAlignment(session({ tree: '(GRCh38:0.1,panTro4:0.1);' }), 'hg38.100way', region, 'hg38')
     expect(alignment.tree).toBeUndefined()
-    expect(note).toMatch(/no tree on the track/)
+    expect(note).toMatch(/the track\u2019s tree is not used; one is estimated from this region/)
   })
 
-  it('uses the track\u2019s tree only when its leaves are the rows that are here', () => {
-    const rows = ['chr1/1001-1010', 'panTro4', 'mm10', 'rn5']
-    expect(treeFitsRows('(panTro4:0.1,(mm10:0.1,rn5:0.1):0.2);', rows)).toBe(true)
-    // the tree of the whole alignment names species this region has not got
-    expect(treeFitsRows('(panTro4:0.1,(mm10:0.1,(rn5:0.1,hg19:0.1):0.1):0.2);', rows)).toBe(false)
-    expect(treeFitsRows('(panTro4:0.1,mm10:0.1);', rows)).toBe(false)
-    // the reference is the first row and is not a leaf of the track's tree
-    expect(treeFitsRows('(panTro4:0.1,(mm10:0.1,rn5:0.1):0.2);', ['chr1/1-10', 'panTro4', 'mm10'])).toBe(false)
+  it('takes a contig and species of any name', async () => {
+    // xrate leaves out a row with a # in its name, and a tree cannot name one with a :
+    const contig = { refName: 'HLA-A*01:01#1', start: 1000, end: 1010 }
+    const sources = [{ name: 'GRCh38' }, { name: 'panTro4', label: 'HG002#1' }, { name: 'mm10' }, { name: 'rn5' }]
+    const { alignment, reference } = await mafAlignment(session({ sources }), 'hg38.100way', contig, 'hg38')
+    expect(alignment.names.slice(0, 2)).toEqual(['HLA-A*01_01_1/1001-1010', 'HG002_1'])
+    expect(reference).toEqual({ row: 'HLA-A*01_01_1/1001-1010', refName: 'HLA-A*01:01#1', start: 1001, reverse: false })
+    expect(parseAlignment(toStockholm(alignment))!.names).toEqual(alignment.names)
+  })
+
+  it('does not ask for bases before the start of a contig', async () => {
+    const { reference } = await mafAlignment(session(), 'hg38.100way', { ...region, start: -3.5, end: 10 }, 'hg38')
+    expect(reference.start).toBe(1)
   })
 
   it('gives every column a genome position, through the text the view holds', async () => {
-    const { alignment, referenceRow } = await mafAlignment(session(), 'hg38.100way', region, 'hg38')
+    const { alignment, reference } = await mafAlignment(session(), 'hg38.100way', region, 'hg38')
     // the view keeps the alignment as Stockholm and reads it back, as it does
     // for one that came from a file
     const reread = parseAlignment(toStockholm(alignment))!
@@ -156,9 +211,9 @@ describe('alignments from a whole-genome alignment track', () => {
     expect(reread.rows).toEqual(alignment.rows)
     // the row name is where the reference position comes from, and because the
     // insertions are left out every column is one base of the reference
-    const coordinates = parseRowName(referenceRow)!
+    const coordinates = parseRowName(reference.row)!
     expect(coordinates).toEqual({ refName: 'chr1', start: 1001, reverse: false })
-    const positions = referencePositions(reread, { row: referenceRow, ...coordinates })
+    const positions = referencePositions(reread, { row: reference.row, ...coordinates })
     expect([...positions]).toEqual([1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009])
   })
 
@@ -174,9 +229,9 @@ describe('alignments from a whole-genome alignment track', () => {
     await expect(mafAlignment(session({ reference: '' }), 'hg38.100way', region, 'hg38')).rejects.toThrow(/returned no sequence/)
     // a track that answers a different number of rows than it has species
     // cannot be paired up with them
-    await expect(mafAlignment(session({ rows: ['ACGT'] }), 'hg38.100way', region, 'hg38')).rejects.toThrow(/1 rows for 3 species/)
+    await expect(mafAlignment(session({ dropRow: true }), 'hg38.100way', region, 'hg38')).rejects.toThrow(/2 rows for 3 species/)
     await expect(
-      mafAlignment(session({ rows: ['----------', '----------', '----------'] }), 'hg38.100way', region, 'hg38'),
+      mafAlignment(session({ rows: { GRCh38: REFERENCE } }), 'hg38.100way', region, 'hg38'),
     ).rejects.toThrow(/no species .* is aligned in that region/)
   })
 })

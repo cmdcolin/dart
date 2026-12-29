@@ -511,7 +511,7 @@ const Inputs = observer(function Inputs({ model, analysis }: { model: Model; ana
     }
   }
 
-  // Whole-genome alignment tracks of the session (jbrowse-plugin-mafviewer):
+  // Whole-genome alignment tracks of the session (JBrowse's MAF plugin):
   // a region of one is already an alignment in the reference's coordinates, so
   // it needs no aligning, only fetching.
   const maf = mafTracks(session as never)
@@ -528,9 +528,9 @@ const Inputs = observer(function Inputs({ model, analysis }: { model: Model; ana
     setAligning(true)
     setAlignNote('')
     mafAlignment(session as never, trackId, region, model.assemblyName)
-      .then(({ alignment: taken, referenceRow, note }) => {
+      .then(({ alignment: taken, reference, note }) => {
         model.setAlignment(toStockholm(taken))
-        chooseRow(referenceRow)
+        model.setReference(reference)
         setAlignNote(note)
       })
       .catch((e: unknown) => setAlignNote(e instanceof Error ? e.message : String(e)))

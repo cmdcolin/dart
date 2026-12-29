@@ -113,6 +113,10 @@ say which row is the reference and where it is in the genome (read from a
 row name like `X83878.1/168-267` if there is one), set the parameters and
 press Run.
 
+*From alignment track…* takes the region in view, or the one the run is
+restricted to, from a whole-genome alignment (MAF) track of the session. A tree
+is estimated from it, whether or not the track has one.
+
 Unaligned FASTA works too: the view offers to align it, and says what
 aligned it and what, if anything, it would not align. The first record is
 the reference and the rest are aligned to it, in its coordinates. The

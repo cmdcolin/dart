@@ -1,22 +1,20 @@
-// Alignments taken from a whole-genome alignment track, as
-// jbrowse-plugin-mafviewer serves them: BigMaf, MAF with tabix, or bgzipped
-// TAF. Nothing is aligned here. The track already holds an alignment in the
+// Alignments taken from a whole-genome alignment track, as JBrowse 5's MAF
+// plugin serves them: BigMaf, MAF with tabix, bgzipped MAF or bgzipped TAF.
+// Nothing is aligned here. The track already holds an alignment in the
 // reference's coordinates, which is what the analyses want, so a region of it
 // becomes a Stockholm alignment and the run proceeds as it would on a file.
 //
-// mafviewer need not be installed: the adapter types and the RPC methods are
-// named as strings and looked for in the session, and mafTracks answers with
-// nothing when they are absent.
+// The adapter types and RPC methods are named as strings and looked for in the
+// session, so mafTracks answers with nothing in a JBrowse without them.
 
 import { getSnapshot, isStateTreeNode } from '@jbrowse/mobx-state-tree'
 
-import { treeLabels } from '../core/alignment'
-
 import type { Alignment } from '../core/alignment'
+import type { ReferenceMapping } from '../core/annotations'
 import type { GenomeRegion } from '../core/run'
 
-// mafviewer's adapters, which all answer MafGetSequences
-const MAF_ADAPTERS = new Set(['BigMafAdapter', 'MafTabixAdapter', 'BgzipTaffyAdapter'])
+// the MAF plugin's adapters, which all answer MafGetSequences
+const MAF_ADAPTERS = new Set(['BigMafAdapter', 'MafTabixAdapter', 'BgzipMafAdapter', 'BgzipTaffyAdapter'])
 
 // How many columns to take in one go. The alignment is held as text in the
 // view, which is saved with the session, so this bounds what a session carries
@@ -35,7 +33,7 @@ interface TrackConf {
   trackId?: string
   type?: string
   name?: string
-  adapter?: { type?: string; samples?: unknown; nhLocation?: unknown }
+  adapter?: { type?: string }
 }
 
 interface SessionLike {
@@ -61,17 +59,33 @@ export function mafTracks(session: SessionLike): MafTrackChoice[] {
     .map((conf) => ({ trackId: conf.trackId!, name: conf.name || conf.trackId! }))
 }
 
-// The samples as mafviewer names them: the adapter's list, which is either
-// names or {id, label} objects.
-function sampleList(samples: unknown): { id: string; label?: string }[] {
-  if (!Array.isArray(samples)) return []
-  return samples.map((s) => (typeof s === 'string' ? { id: s } : (s as { id: string; label?: string })))
+// A species of the track, by the name the RPC methods know it by.
+interface Species {
+  name: string
+  label?: string
 }
 
-// A name Stockholm can carry: no whitespace, and distinct from the names
-// already taken.
+// What LinearMafGetAlignmentData says of a region: the track's species and tree
+// as its adapter resolves them, and which species the file's parser read as the
+// reference. That is undefined where the track does not list the reference.
+interface MafRegion {
+  samples: Species[]
+  treeNewick?: string
+  regionData: { refSampleId?: string }
+}
+
+// A later row of a species that is in one block more than once is listed as
+// `mm10~2`. It is a paralogous copy and not a species of its own.
+function isCopy(name: string, listed: Set<string>) {
+  const parent = /^(.+)~\d+$/.exec(name)?.[1]
+  return parent !== undefined && listed.has(parent)
+}
+
+// A name both Stockholm and a tree can carry, distinct from the names already
+// taken: no whitespace or Newick punctuation, and no #, since xrate leaves out
+// a row with one in its name (PanSN's HG002#1) and says so only in its log.
 function stockholmName(name: string, taken: Set<string>, coordinates = false) {
-  let clean = name.trim().replace(/\s+/g, '_') || 'unnamed'
+  let clean = name.trim().replace(/[\s(),:;#]+/g, '_') || 'unnamed'
   // a species name of this shape would be read as a reference position, which
   // is what the reference row's own name is for
   if (!coordinates && /\/\d+-\d+$/.test(clean)) clean += '_'
@@ -83,8 +97,9 @@ function stockholmName(name: string, taken: Set<string>, coordinates = false) {
 
 /**
  * A region of a whole-genome alignment track, as an alignment anchored on the
- * reference. The reference's own sequence is the first row: mafviewer returns
- * one row per other species and leaves the reference to the assembly.
+ * reference. The reference's own sequence is the first row, read from the
+ * assembly, since the alignment need not cover the whole region; the track's
+ * row for it is left out.
  *
  * Insertions relative to the reference are left out, so every column is a
  * reference base and the analyses' coordinates are the genome's.
@@ -92,9 +107,9 @@ function stockholmName(name: string, taken: Set<string>, coordinates = false) {
 export async function mafAlignment(
   session: SessionLike,
   trackId: string,
-  region: GenomeRegion,
+  within: GenomeRegion,
   assemblyName: string,
-): Promise<{ alignment: Alignment; referenceRow: string; note: string }> {
+): Promise<{ alignment: Alignment; reference: ReferenceMapping & { row: string }; note: string }> {
   const conf = confs(session).find((c) => c.trackId === trackId)
   if (!conf) throw new Error(`the session has no track "${trackId}"`)
   const adapterConfig = plain(conf.adapter)
@@ -103,6 +118,9 @@ export async function mafAlignment(
   }
   const rpcManager = session.rpcManager
   if (!rpcManager) throw new Error('this session has no RPC manager, so a track cannot be read')
+  // a visible region starts and ends within a base, and MafGetSequences leaves
+  // out every base it would write at a fraction of a column
+  const region = { ...within, start: Math.max(0, Math.floor(within.start)), end: Math.ceil(within.end) }
   const columns = region.end - region.start
   if (columns <= 0) throw new Error('that region has no columns in it')
   if (columns > MAF_COLUMN_LIMIT) {
@@ -111,16 +129,16 @@ export async function mafAlignment(
 
   const sessionId = `xrate-maf-${trackId}`
   const rpcRegion = { ...region, assemblyName }
-  let samples = sampleList(conf.adapter?.samples)
-  if (!samples.length) {
-    // an adapter that was configured without a list can work them out itself
-    const answered = await rpcManager.call(sessionId, 'MafGetSamples', {
-      sessionId,
-      regions: [rpcRegion],
-      adapterConfig,
-    })
-    samples = sampleList(answered)
-  }
+  const { samples: listed, treeNewick: tree, regionData } = (await rpcManager.call(sessionId, 'LinearMafGetAlignmentData', {
+    sessionId,
+    regions: [rpcRegion],
+    adapterConfig,
+  })) as MafRegion
+  // the reference is one of the species and is read from the assembly instead
+  const referenceSpecies = regionData.refSampleId
+  const listedNames = new Set(listed.map((sample) => sample.name))
+  const samples = listed.filter((sample) => sample.name !== referenceSpecies && !isCopy(sample.name, listedNames))
+  const copies = listed.filter((sample) => isCopy(sample.name, listedNames)).length
   if (!samples.length) throw new Error(`"${conf.name || trackId}" reports no species in that region`)
 
   const assembly = session.assemblyManager?.get(assemblyName) as { configuration?: { sequence?: { adapter?: unknown } } } | undefined
@@ -129,7 +147,7 @@ export async function mafAlignment(
 
   // the rows and the reference they are aligned to are two fetches that do not
   // wait on each other
-  const [rows, reference] = (await Promise.all([
+  const [sequences, referenceSequence] = (await Promise.all([
     rpcManager.call(sessionId, 'MafGetSequences', {
       sessionId,
       regions: [rpcRegion],
@@ -141,30 +159,31 @@ export async function mafAlignment(
       includeInsertions: false,
     }),
     rpcManager.call(sessionId, 'CoreGetSequence', { region: rpcRegion, adapterConfig: sequenceAdapter }),
-  ])) as unknown[]
+  ])) as [{ rows?: unknown } | undefined, unknown]
+  const rows = sequences?.rows
 
   if (!Array.isArray(rows) || rows.length !== samples.length) {
     throw new Error(`"${conf.name || trackId}" answered ${Array.isArray(rows) ? rows.length : 'nothing'} rows for ${samples.length} species`)
   }
-  if (typeof reference !== 'string' || !reference.length) {
+  if (typeof referenceSequence !== 'string' || !referenceSequence.length) {
     throw new Error(`the assembly "${assemblyName}" returned no sequence for that region`)
   }
 
   // the rows a species is absent from are all gaps, which tells the analyses
-  // nothing and leaves the tree a branch it cannot place
+  // nothing
   const absent: string[] = []
   const taken = new Set<string>()
   const names = [stockholmName(`${region.refName}/${region.start + 1}-${region.end}`, taken, true)]
   // one case throughout: the track's rows arrive lowercased, and a reference
   // is often soft-masked, which xrate has no notion of
-  const kept = [reference.toUpperCase()]
+  const kept = [referenceSequence.toUpperCase()]
   for (const [i, sample] of samples.entries()) {
     const row = String(rows[i] ?? '').toUpperCase()
     if (!/[^-.\s]/.test(row)) {
-      absent.push(sample.label || sample.id)
+      absent.push(sample.label || sample.name)
       continue
     }
-    names.push(stockholmName(sample.label || sample.id, taken))
+    names.push(stockholmName(sample.label || sample.name, taken))
     kept.push(row)
   }
   if (kept.length < 2) throw new Error(`no species of "${conf.name || trackId}" is aligned in that region`)
@@ -176,41 +195,11 @@ export async function mafAlignment(
     rows: kept.map((row) => row.padEnd(width, '-')),
   }
 
-  const tree = await newickTree(conf)
-  const usable = tree !== undefined && treeFitsRows(tree, names)
-  if (usable) alignment.tree = tree
-
   const notes = [`${names.length} rows, ${width} columns from ${conf.name || trackId}`]
   if (absent.length) notes.push(`not in this region: ${absent.join(', ')}`)
-  if (tree && !usable) notes.push('the track\u2019s tree does not name these rows, so one is estimated')
-  else if (!tree) notes.push('no tree on the track, so one is estimated')
-  return { alignment, referenceRow: names[0]!, note: notes.join('; ') }
-}
-
-/**
- * Whether the track's tree can be used as it stands. mafviewer draws the tree
- * of the whole alignment beside its rows; xrate needs one whose leaves are the
- * rows it is given, which a region some species are absent from will not have.
- * The reference is the first name and is the tree's root, not a leaf of it.
- */
-export function treeFitsRows(tree: string, names: string[]): boolean {
-  const labels = [...treeLabels(tree)]
-  const rows = new Set(names.slice(1))
-  return labels.length === rows.size && labels.every((label) => rows.has(label))
-}
-
-// The track's Newick tree, if it has one that can be fetched.
-async function newickTree(conf: TrackConf): Promise<string | undefined> {
-  const location = conf.adapter?.nhLocation as { uri?: string } | undefined
-  // the adapter's default is a placeholder, not a file
-  if (!location?.uri || location.uri.startsWith('/path/to/')) return undefined
-  try {
-    const { openLocation } = await import('@jbrowse/core/util/io')
-    const text = await openLocation(location as never).readFile('utf8')
-    return typeof text === 'string' && text.trim() ? text.trim() : undefined
-  } catch {
-    // a tree that cannot be read is not worth failing the alignment for: one
-    // is estimated instead, and the note says so
-    return undefined
-  }
+  if (copies) notes.push(`${copies} duplicated ${copies === 1 ? 'row' : 'rows'} left out`)
+  notes.push(tree ? 'the track\u2019s tree is not used; one is estimated from this region' : 'no tree on the track, so one is estimated')
+  // the contig as the genome names it, which the row's name need not be
+  const reference = { row: names[0]!, refName: region.refName, start: region.start + 1, reverse: false }
+  return { alignment, reference, note: notes.join('; ') }
 }

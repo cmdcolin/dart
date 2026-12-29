@@ -85,6 +85,23 @@ function config(base) {
     tracks: [
       xrateTrack('xrate-conservation', 'Conservation (xrate wiggle)', 'QuantitativeTrack', 'wiggle'),
       xrateTrack('xrate-classes', 'Conservation classes (xrate #=GC)', 'FeatureTrack', 'gc:CONSERVATION'),
+      // tests/data/tree.stk again, as a whole-genome alignment of chrT, in two
+      // blocks. The chimp has the human's bases and start and comes before it,
+      // and the mouse is in the second block twice. The columns are described in
+      // JBrowse's MAF track guide; made with
+      //   bgzip mammals.maf.bed && tabix -p bed mammals.maf.bed.gz
+      {
+        type: 'MafTrack',
+        trackId: 'mammals-maf',
+        name: 'Mammals (MAF)',
+        assemblyNames: ['demo'],
+        adapter: {
+          type: 'MafTabixAdapter',
+          uri: `${base}/data/mammals.maf.bed.gz`,
+          tree: `${base}/data/mammals.nh`,
+          refSample: 'human',
+        },
+      },
     ],
     defaultSession: {
       name: 'xrate demo',
@@ -117,8 +134,19 @@ function serve(roots) {
       let file = path.join(root, decodeURIComponent(url.pathname.slice(prefix.length)))
       if (fs.existsSync(file) && fs.statSync(file).isDirectory()) file = path.join(file, 'index.html')
       if (file.startsWith(root) && fs.existsSync(file)) {
-        response.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream' })
-        response.end(fs.readFileSync(file))
+        const type = TYPES[path.extname(file)] || 'application/octet-stream'
+        const body = fs.readFileSync(file)
+        // JBrowse reads an indexed file by ranges
+        const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range ?? '')
+        if (range) {
+          const start = Number(range[1])
+          const end = Math.min(range[2] ? Number(range[2]) : Infinity, body.length - 1)
+          response.writeHead(206, { 'Content-Type': type, 'Content-Range': `bytes ${start}-${end}/${body.length}` })
+          response.end(body.subarray(start, end + 1))
+          return
+        }
+        response.writeHead(200, { 'Content-Type': type })
+        response.end(body)
         return
       }
     }
@@ -132,6 +160,9 @@ const dataDir = path.join(workspace, '.jbrowse', 'data-xrate')
 fs.mkdirSync(dataDir, { recursive: true })
 fs.copyFileSync(path.join(repo, 'tests/data/tree.stk'), path.join(dataDir, 'mammals.stk'))
 fs.copyFileSync(path.join(repo, 'grammars/conservation_phylohmm.eg'), path.join(dataDir, 'conservation_phylohmm.eg'))
+for (const file of ['mammals.maf.bed.gz', 'mammals.maf.bed.gz.tbi', 'mammals.nh']) {
+  fs.copyFileSync(path.join(plugin, 'test/data', file), path.join(dataDir, file))
+}
 
 const server = await serve([
   ['/plugin/', path.join(plugin, 'dist')],
@@ -578,6 +609,40 @@ async function test() {
     check('the restriction can be lifted again',
           await page.getByText('Running on the whole alignment.').last().isVisible())
     if (screenshots) await page.screenshot({ path: path.join(screenshots, 'jbrowse-training.png'), fullPage: true })
+
+    // an alignment taken from a whole-genome alignment track: the reference
+    // once, under its coordinates
+    await location.fill('chrT:1001-1046')
+    await location.press('Enter')
+    await page.waitForTimeout(3000)
+    await page.getByRole('button', { name: 'Add', exact: true }).click()
+    await page.getByText('xrate analyses').click()
+    await page.getByText('RNA secondary structure (Pfold)').last().click()
+    await page.getByRole('button', { name: 'From alignment track…' }).last().click()
+    await page.getByRole('menuitem', { name: 'Mammals (MAF)' }).click()
+    const takenNote = page.getByText(/columns from Mammals \(MAF\)|answered|no such|no species|Error/).last()
+    await takenNote.waitFor({ timeout: 30000 })
+    const mafNote = await takenNote.textContent()
+    check('a region of an alignment track is taken', /^4 rows, \d+ columns from Mammals \(MAF\); 1 duplicated row left out; the track’s tree is not used; one is estimated from this region$/.test(mafNote), mafNote)
+    const mafText = await page.locator('textarea[placeholder^="# STOCKHOLM 1.0 … (with"]').last().inputValue()
+    const mafRows = Object.fromEntries([...mafText.matchAll(/^([^#\s]\S*)\s+(\S+)$/gm)].map(([, name, row]) => [name, row.toLowerCase()]))
+    const [mafReference, ...mafSpecies] = Object.keys(mafRows)
+    const [, mafStart, mafEnd] = (/^chrT\/(\d+)-(\d+)$/.exec(mafReference) ?? []).map(Number)
+    // the view can show a little more than the 46 bases that are aligned
+    const treeRow = (name) => new RegExp(`^${name}\\s+(\\S+)$`, 'm').exec(read('tests/data/tree.stk'))[1]
+    const inPlace = (name) => '-'.repeat(1001 - mafStart) + treeRow(name) + '-'.repeat(mafEnd - 1046)
+    check('the reference is there once, from the assembly, and every species is in its place',
+          mafRows[mafReference].slice(1001 - mafStart, 1047 - mafStart) === treeRow('human') &&
+            mafRows[mafReference].length === mafEnd - mafStart + 1 &&
+            mafSpecies.join() === 'chimp,mouse,rat' && mafSpecies.every((name) => mafRows[name] === inPlace(name)), mafText)
+    const shown = await page.getByText('Reproduce with the xrate program', { exact: true }).count()
+    await page.getByRole('button', { name: 'Run', exact: true }).last().click()
+    await page.waitForFunction(
+      (n) => [...document.querySelectorAll('*')].filter((e) => !e.children.length && e.textContent === 'Reproduce with the xrate program').length > n,
+      shown,
+      { timeout: 60000 },
+    )
+    check('an analysis runs on it', true)
 
     check('no uncaught errors in the page', errors.length === 0, errors.join(' | '))
   } catch (err) {

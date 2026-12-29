@@ -186,15 +186,14 @@ annotation of reference positions uses.
   the pairs merged on the query); it also opens FASTA, Stockholm or Clustal
   files and Newick trees, and shows values per column (`columnTracks`).
   Other plugins can launch it through an extension point.
-- **[jbrowse-plugin-mafviewer](https://github.com/GMOD/jbrowse-plugin-mafviewer)**
+- **JBrowse's MAF plugin**
   shows whole-genome alignments (`BigMafAdapter`, `MafTabixAdapter`,
-  `BgzipTaffyAdapter`) as tracks in reference coordinates, with a Newick
-  tree (`nhLocation`) drawn beside the rows. Its `MafGetSequences` RPC
-  method returns a region as one aligned row per species, in the order of
-  the adapter's `samples`; the reference's own row is not among them,
-  because the adapters keep it as the feature's `seq`.
+  `BgzipMafAdapter`, `BgzipTaffyAdapter`) as tracks in reference coordinates,
+  with a Newick tree (`treeLocation`) drawn beside the rows. Its
+  `MafGetSequences` RPC method returns a region as one aligned row per
+  species it is asked for, in that order.
 
-msaview is built around proteins; mafviewer around alignments made
+msaview is built around proteins; the MAF plugin around alignments made
 elsewhere. Neither builds a nucleotide alignment, and a protein alignment
 is the wrong thing for a viral genome or for dN/dS, which need nucleotide
 alignments whose gaps fall in whole codons inside genes.
@@ -218,8 +217,8 @@ project on its own clock, and nothing that has to ship depends on it.
 
 In order of value for the effort:
 
-1. **Files** (as today), plus **mafviewer tracks**: a region of a MAF,
-   BigMaf or TAF track through `MafGetSequences`, with the track's tree.
+1. **Files** (as today), plus **MAF tracks**: a region of a MAF,
+   BigMaf or TAF track through `MafGetSequences`.
    Whole-genome alignments (UCSC's, Cactus) then work with every analysis,
    with no aligning in the browser. Built; see [Whole-genome alignment
    tracks](#whole-genome-alignment-tracks).
@@ -358,7 +357,7 @@ In order of value for the effort:
 
 #### Whole-genome alignment tracks
 
-`XrateAnalysisView/mafAlignment.ts` takes a region of a mafviewer track and
+`XrateAnalysisView/mafAlignment.ts` takes a region of a MAF track and
 gives back an alignment, which goes into the view's alignment field as
 Stockholm, exactly where a pasted or opened file goes. Nothing is aligned:
 the track holds an alignment in the reference's coordinates already, which
@@ -366,12 +365,18 @@ is the shape the analyses want. The view offers "From alignment track…"
 whenever the session has such a track, and takes the region from the
 restricted region if one is set and from the visible one otherwise.
 
-mafviewer need not be installed. Its adapter types and RPC methods are named
-as strings and looked for in the session, so without it `mafTracks` answers
-with nothing and the button does not appear. The plugin does not depend on
-it.
+MAF tracks are part of JBrowse 5 (they were jbrowse-plugin-mafviewer's in
+JBrowse 4, whose RPC methods answered differently and are not supported).
+The adapter types and RPC methods are named as strings and looked for in the
+session, so in a JBrowse without them `mafTracks` answers with nothing and the
+button does not appear.
 
-What the RPC is asked for matters in two places.
+`LinearMafGetAlignmentData` gives the track's species and tree, as its adapter
+resolves them from its `samples`, its tree file, its samples table or, where
+none is configured, the region itself. It also says which species the file's
+parser read as the reference (`refSampleId`).
+
+What the RPC is asked for matters in three places.
 
 - `showAllLetters: true`. The default writes a `.` wherever a species
   matches the reference, which is how the track is drawn and is not a
@@ -380,23 +385,28 @@ What the RPC is asked for matters in two places.
   reference, so a column is a genome position and the result tracks need no
   mapping beyond the one they already do. Insertions relative to the
   reference are dropped, which is the cost.
+- Whole bases. A visible region starts and ends within a base, and the RPC
+  leaves out every base it would write at a fraction of a column.
 
-The reference's own row is not in the RPC's answer, because the adapters
-keep it as the feature's `seq`; it is fetched from the assembly with
-`CoreGetSequence` and put first, named `refName/start-end` so the view reads
-the reference position off it as it does for a file. A species the region
+The reference is usually one of the track's species. Its row is left out and
+the reference is fetched from the assembly with `CoreGetSequence` instead, as
+the alignment need not cover the whole region, and put first, named
+`refName/start-end` so the view reads the reference position off it as it does
+for a file. Which species it is comes from `refSampleId` and is not inferred
+from the bases, since a close strain can have the same ones. The second and
+later rows of a species that is duplicated in a block are left out, and the
+summary counts them. A species the region
 has no alignment for comes back as a row of gaps, which tells the analyses
 nothing and leaves a tree a branch it cannot place, so those rows are
 dropped and the summary says which. Species names are made into names
-Stockholm can carry: whitespace becomes `_`, duplicates are numbered, and a
+Stockholm and a tree can carry: whitespace, Newick punctuation and `#` become `_`, duplicates are numbered, and a
 name shaped like coordinates gets a `_` so it is not read as a reference
 position.
 
-The track's tree is used only when its leaves are exactly the rows that are
-here (`treeFitsRows`): `nhLocation` names the tree of the whole alignment,
-and a region some species are absent from needs one estimated instead. The
-adapter's default `nhLocation` is the placeholder `/path/to/my.nh`, which is
-not a file, so it is not taken for one.
+The track's tree is not used yet, and the summary says so: a tree is estimated
+from the region, as for an alignment that comes without one. The track's tree
+is of the whole alignment, so using it means fitting it to the species a region
+has.
 
 #### Trees
 
@@ -1195,7 +1205,7 @@ deployments have; separate workers do not).
 6. **XDecoder**: the outputs above, training, validation on viral
    alignments. Done.
 7. **Alignment sources**. Done: the extension point and MAF tracks through
-   mafviewer (see [Whole-genome alignment
+   JBrowse's MAF plugin (see [Whole-genome alignment
    tracks](#whole-genome-alignment-tracks)), Nextclade's aligner, FastTree
    (see [Trees](#trees)), spliced CDSs for dN/dS (see [Splicing a coding
    sequence](#splicing-a-coding-sequence)) and msaview interoperation (see
